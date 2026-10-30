@@ -27,7 +27,7 @@ def generate_launch_description():
 
     serial_device_arg = DeclareLaunchArgument(
         "serial_device",
-        default_value=os.environ.get("SERIAL_DEVICE", "/dev/ttyACM0"),
+        default_value=os.environ.get("SERIAL_DEVICE", "/dev/ttyS0"),
         description="Pico serial device: /dev/ttyACM0 for USB or /dev/serial0 for GPIO UART",
     )
 
@@ -262,7 +262,6 @@ def generate_launch_description():
             localization,
             delayed_launch,
             robot_localization_launch,
-            imu_driver_node,
             web_gui_launch,
         ]
     )

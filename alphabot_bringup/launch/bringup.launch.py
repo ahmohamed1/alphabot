@@ -22,6 +22,18 @@ def generate_launch_description():
     )
     robot_model = LaunchConfiguration("robot_model")
 
+    serial_device_arg = DeclareLaunchArgument(
+        "serial_device",
+        default_value=os.environ.get("SERIAL_DEVICE", "/dev/ttyACM0"),
+        description="Pico serial device: /dev/ttyACM0 for USB or /dev/serial0 for GPIO UART",
+    )
+
+    lidar_port_arg = DeclareLaunchArgument(
+        "lidar_port",
+        default_value=os.environ.get("LIDAR_PORT", "/dev/ttyUSB1"),
+        description="XV-11 LiDAR serial device",
+    )
+
     use_sim_time_arg = DeclareLaunchArgument(name="use_sim_time", default_value="False",
                                       description="Use simulated time"
     )
@@ -35,10 +47,17 @@ def generate_launch_description():
             "launch",
             "hardware_interface.launch.py"
         ),
-        launch_arguments={"robot_model": robot_model}.items(),
+        launch_arguments={
+            "robot_model": robot_model,
+            "serial_device": LaunchConfiguration("serial_device"),
+        }.items(),
     )
 
-    scanner = Node(package="xv_11_driver", executable="xv_11_driver")
+    scanner = Node(
+        package="xv_11_driver",
+        executable="xv_11_driver",
+        parameters=[{"port": LaunchConfiguration("lidar_port")}],
+    )
 
     controller = IncludeLaunchDescription(
         os.path.join(
@@ -98,6 +117,8 @@ def generate_launch_description():
     return LaunchDescription(
         [
             robot_model_arg,
+            serial_device_arg,
+            lidar_port_arg,
             use_sim_time_arg,
             hardware_interface,
             controller,

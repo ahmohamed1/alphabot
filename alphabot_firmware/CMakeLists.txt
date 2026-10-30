@@ -62,6 +62,7 @@ install(
 install(PROGRAMS
   ${PROJECT_NAME}/mpu6050_driver.py
   ${PROJECT_NAME}/calibrate_odometry.py
+  ${PROJECT_NAME}/uart_diagnostics.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
