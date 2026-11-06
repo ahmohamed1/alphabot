@@ -1,0 +1,16 @@
+scan_to_scan_filter_chain:
+  ros__parameters:
+    filters:
+      - name: robot_body_filter
+        type: laser_filters/LaserScanBoxFilter
+        params:
+          box_frame: laser_link # Change to your actual lidar frame_id
+          # Define the min/max X, Y, Z boundaries of the robot relative to the lidar
+          min_x: -0.17
+          max_x: 0.17
+          min_y: -0.14
+          max_y: 0.14
+          min_z: -0.1
+          max_z: 0.1
+          # Points INSIDE this box will be removed (set to NaN or Max Range)
+          remove__points_inside: true 
