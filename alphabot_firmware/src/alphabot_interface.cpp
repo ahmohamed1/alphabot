@@ -193,9 +193,12 @@ CallbackReturn AlphabotInterface::on_activate(const rclcpp_lifecycle::State &)
     arduino_.SetBaudRate(LibSerial::BaudRate::BAUD_115200);
     arduino_.FlushIOBuffers();
     pico_connection_confirmed_ = false;
-    last_link_reply_ = std::chrono::steady_clock::now();
-    last_heartbeat_ = last_link_reply_;
+    const auto now = std::chrono::steady_clock::now();
+
+    last_link_reply_ = now;
+    last_heartbeat_ = now;
     arduino_.Write("CONNECT\n");
+    
   } catch (const std::exception &error) {
     RCLCPP_ERROR_STREAM(
       rclcpp::get_logger("AlphabotInterface"), "Could not open " << port_ << ": " << error.what());
@@ -214,7 +217,11 @@ CallbackReturn AlphabotInterface::on_deactivate(const rclcpp_lifecycle::State &)
 
 CallbackReturn AlphabotInterface::on_error(const rclcpp_lifecycle::State &)
 {
-  return on_deactivate(rclcpp_lifecycle::State());
+  std::lock_guard<std::mutex> lock(serialMutex);
+
+  closeConnection();
+
+  return CallbackReturn::SUCCESS;
 }
 
 hardware_interface::return_type AlphabotInterface::read(const rclcpp::Time &, const rclcpp::Duration &)
@@ -227,7 +234,7 @@ hardware_interface::return_type AlphabotInterface::read(const rclcpp::Time &, co
     }
     // Keep partial lines across reads, without blocking the control loop on
     // a missing newline or allowing continuous input to starve write().
-    for (size_t bytes = 0; bytes < 4096 && arduino_.IsDataAvailable(); ++bytes) {
+    for (size_t bytes = 0; bytes < 512 && arduino_.IsDataAvailable(); ++bytes) {
       char byte;
       arduino_.ReadByte(byte, 1);
       if (byte == '\r') {
@@ -248,7 +255,7 @@ hardware_interface::return_type AlphabotInterface::read(const rclcpp::Time &, co
         continue;
       }
 
-      if (line == "CONNECTED") {
+      if (line == "CONNECTED,WATCHDOG_V1" || line == "CONNECTED") {
         if (pico_connection_confirmed_) {
           throw std::runtime_error("Unexpected Pico connection reset");
         }
@@ -455,10 +462,26 @@ hardware_interface::return_type AlphabotInterface::read(const rclcpp::Time &, co
       }
     }
 
-    const auto timeout = pico_connection_confirmed_
-      ? std::chrono::milliseconds(1000) : std::chrono::milliseconds(3000);
-    if (std::chrono::steady_clock::now() - last_link_reply_ >= timeout) {
-      throw std::runtime_error("Pico connection/heartbeat acknowledgement timed out");
+
+    const auto now = std::chrono::steady_clock::now();
+
+    if (!pico_connection_confirmed_)
+    {
+        // Initial connection timeout: 3 seconds.
+        if (now - last_link_reply_ >= std::chrono::milliseconds(3000))
+        {
+            throw std::runtime_error(
+                "Pico connection acknowledgement timed out");
+        }
+    }
+    else
+    {
+        // Heartbeat acknowledgement timeout: 1 second.
+        if (now - last_link_reply_ >= std::chrono::milliseconds(1000))
+        {
+            throw std::runtime_error(
+                "Pico heartbeat acknowledgement timed out");
+        }
     }
   } catch (const std::exception &error) {
     RCLCPP_ERROR_STREAM(node_->get_logger(), "Pico serial read failed: " << error.what());
@@ -468,35 +491,66 @@ hardware_interface::return_type AlphabotInterface::read(const rclcpp::Time &, co
   return hardware_interface::return_type::OK;
 }
 
-hardware_interface::return_type AlphabotInterface::write(const rclcpp::Time &, const rclcpp::Duration &)
+hardware_interface::return_type AlphabotInterface::write(
+  const rclcpp::Time &,
+  const rclcpp::Duration &)
 {
   std::lock_guard<std::mutex> lock(serialMutex);
-  if (!arduino_.IsOpen()) {
-    RCLCPP_ERROR(node_->get_logger(), "Cannot write: Pico serial port is closed.");
+
+  if (!arduino_.IsOpen())
+  {
+    RCLCPP_ERROR(
+      node_->get_logger(),
+      "Cannot write: Pico serial port is closed.");
+
     return hardware_interface::return_type::ERROR;
   }
-  if (!pico_connection_confirmed_) {
+
+  if (!pico_connection_confirmed_)
+  {
     return hardware_interface::return_type::OK;
   }
-  const double rightSpeed = std::isfinite(velocity_commands_[0]) ? velocity_commands_[0] : 0.0;
-  const double leftSpeed = std::isfinite(velocity_commands_[1]) ? velocity_commands_[1] : 0.0;
-  std::ostringstream command;
-  command << std::fixed << std::setprecision(3) << "S," << leftSpeed << "," << rightSpeed << "\n";
 
-  try {
+  const double leftSpeed =
+    std::isfinite(velocity_commands_[0])
+      ? velocity_commands_[0] : 0.0;
+
+  const double rightSpeed =
+    std::isfinite(velocity_commands_[1])
+      ? velocity_commands_[1] : 0.0;
+
+  std::ostringstream command;
+
+  command << std::fixed
+          << std::setprecision(3)
+          << "S,"
+          << leftSpeed
+          << ","
+          << rightSpeed
+          << "\n";
+
+  try
+  {
     const auto now = std::chrono::steady_clock::now();
-    if (now - last_link_reply_ >= std::chrono::milliseconds(1000)) {
-      throw std::runtime_error("Pico heartbeat acknowledgement timed out");
-    }
-    if (now - last_heartbeat_ >= std::chrono::milliseconds(250)) {
+
+    // Send heartbeat every 250 ms.
+    if (now - last_heartbeat_ >= std::chrono::milliseconds(250))
+    {
       arduino_.Write("HEARTBEAT\n");
       last_heartbeat_ = now;
     }
+
+    // Send motor speed command.
     arduino_.Write(command.str());
-  } catch (const std::exception &error) {
+  }
+  catch (const std::exception &error)
+  {
     RCLCPP_ERROR_STREAM(
-      rclcpp::get_logger("AlphabotInterface"), "Could not send " << command.str() << ": " << error.what());
+      node_->get_logger(),
+      "Could not send motor command: " << error.what());
+
     closeConnection();
+
     return hardware_interface::return_type::ERROR;
   }
 

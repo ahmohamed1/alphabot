@@ -15,21 +15,12 @@ from robot_model import get_robot_model, VALID_ROBOT_MODELS  # noqa: E402
 
 def generate_launch_description():
 
-    selected_model = get_robot_model()
-
-    robot_model_arg = DeclareLaunchArgument(
-        name="robot_model",
-        default_value="servicebot",
-        description=f"Robot model to bring up. One of {VALID_ROBOT_MODELS}"
-    )
-    robot_model = LaunchConfiguration("robot_model")
-    is_servicebot = PythonExpression(["'", robot_model, "' == 'servicebot'"])
-
-    serial_device_arg = DeclareLaunchArgument(
-        "serial_device",
-        default_value=os.environ.get("SERIAL_DEVICE", "/dev/ttyS0"),
-        description="Pico serial device: /dev/ttyACM0 for USB or /dev/serial0 for GPIO UART",
-    )
+    # robot_model_arg = DeclareLaunchArgument(
+    #     name="robot_model",
+    #     default_value="servicebot",
+    #     description=f"Robot model to bring up. One of {VALID_ROBOT_MODELS}"
+    # )
+    # robot_model = LaunchConfiguration("robot_model")
 
 
     use_sim_time_arg = DeclareLaunchArgument(
@@ -39,10 +30,6 @@ def generate_launch_description():
     )
     alphabot_controller_pkg = get_package_share_directory("alphabot_controller")
 
-    use_slam_arg = DeclareLaunchArgument(
-        "use_slam",
-        default_value="false"
-    )
 
     hardware_interface = IncludeLaunchDescription(
         os.path.join(
@@ -50,17 +37,16 @@ def generate_launch_description():
             "launch",
             "hardware_interface.launch.py"
         ),
-        launch_arguments={
-            "robot_model": robot_model,
-            "serial_device": LaunchConfiguration("serial_device"),
-        }.items(),
+        # launch_arguments={
+        #     "robot_model": robot_model,
+        #     "serial_device": LaunchConfiguration("serial_device"),
+        # }.items(),
     )
 
     # 1. Remap the raw scanner output to /scan_raw
     scanner = Node(
         package="xv_11_driver",
         executable="xv_11_driver",
-        condition=UnlessCondition(is_servicebot),
         remappings=[
             ('/scan', '/scan_raw')
         ]
@@ -78,7 +64,7 @@ def generate_launch_description():
         package="laser_filters",
         executable="scan_to_scan_filter_chain",
         name="laser_filter_node",
-        condition=UnlessCondition(is_servicebot),
+        # condition=UnlessCondition(is_servicebot),
         parameters=[laser_filter_config],
         remappings=[
             ('/scan', '/scan_raw'),          # Target the incoming raw data
@@ -92,10 +78,10 @@ def generate_launch_description():
             "launch",
             "controller.launch.py",
         ),
-        launch_arguments={
-            "use_simple_controller": "False",
-            "use_python": "False",
-        }.items(),
+        # launch_arguments={
+        #     "use_simple_controller": "False",
+        #     "use_python": "False",
+        # }.items(),
     )
 
     twist_mux_launch = IncludeLaunchDescription(
@@ -134,10 +120,9 @@ def generate_launch_description():
     return LaunchDescription(
         [
             SetEnvironmentVariable("RMW_IMPLEMENTATION", "rmw_fastrtps_cpp"),
-            robot_model_arg,
-            serial_device_arg,
+            # robot_model_arg,
+            # serial_device_arg,
             use_sim_time_arg,
-            use_slam_arg,
             hardware_interface,
             controller,
             scanner,

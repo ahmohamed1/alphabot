@@ -11,13 +11,13 @@ def generate_launch_description():
 
     robot_model_arg = DeclareLaunchArgument(
         name="robot_model",
-        default_value=os.environ.get("ROBOT_MODEL", "alphabot"),
+        default_value="servicebot",
         description="Robot model to bring up. One of ['alphabot', 'servicebot']"
     )
 
     serial_device_arg = DeclareLaunchArgument(
         name="serial_device",
-        default_value=os.environ.get("SERIAL_DEVICE", "/dev/ttyACM0"),
+        default_value="/dev/ttyS0",
         description="Pico serial device: /dev/ttyACM0 for USB or /dev/serial0 for GPIO UART",
     )
 

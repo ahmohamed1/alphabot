@@ -17,7 +17,7 @@
                 <param name="port">$(arg serial_device)</param>
                 <param name='wheel_left_joint'>wheel_left_joint</param>
                 <param name='wheel_right_joint'>wheel_right_joint</param>
-                <param name='enc_ticks_per_rev'>990</param>
+                <param name='enc_ticks_per_rev'>3960.0</param>
                 <param name='loop_rate'>30.0</param>
             </hardware>
         </xacro:unless>
