@@ -21,8 +21,18 @@ def generate_launch_description():
     joy_teleop = Node(
         package="joy_teleop",
         executable="joy_teleop",
-        parameters=[os.path.join(get_package_share_directory("alphabot_controller"), "config", "joy_teleop.yaml"),
-                    {"use_sim_time": LaunchConfiguration("use_sim_time")}],
+        parameters=[
+            os.path.join(
+                get_package_share_directory("alphabot_controller"),
+                "config",
+                "joy_teleop.yaml"
+            ),
+            {"use_sim_time": LaunchConfiguration("use_sim_time")}
+        ],
+        remappings=[
+            ("input_joy/cmd_vel_stamped",
+            "/alphabot_controller/cmd_vel")
+        ],
     )
 
     joy_node = Node(
@@ -32,37 +42,11 @@ def generate_launch_description():
         parameters=[os.path.join(get_package_share_directory("alphabot_controller"), "config", "joy_config.yaml"),
                     {"use_sim_time": LaunchConfiguration("use_sim_time")}]
     )
-    
-    twist_mux_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(
-                get_package_share_directory("twist_mux"),
-                "launch",
-                "twist_mux_launch.py"
-            )
-        ),
-        launch_arguments={
-            "cmd_vel_out": "alphabot_controller/cmd_vel_unstamped",
-            "config_locks": os.path.join(alphabot_controller_pkg, "config", "twist_mux_locks.yaml"),
-            "config_topics": os.path.join(alphabot_controller_pkg, "config", "twist_mux_topics.yaml"),
-            "config_joy": os.path.join(alphabot_controller_pkg, "config", "twist_mux_joy.yaml"),
-            "use_sim_time": LaunchConfiguration("use_sim_time"),
-        }.items(),
-    )
-
-    twist_relay_node = Node(
-        package="alphabot_controller",
-        executable="twist_relay",
-        name="twist_relay",
-        parameters=[{"use_sim_time": LaunchConfiguration("use_sim_time")}]
-    )
 
     return LaunchDescription(
         [
             use_sim_time_arg,
             joy_teleop,
             joy_node,
-            twist_mux_launch,
-            twist_relay_node,
         ]
     )
