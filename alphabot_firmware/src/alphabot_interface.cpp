@@ -226,17 +226,54 @@ CallbackReturn AlphabotInterface::on_error(const rclcpp_lifecycle::State &)
 
 hardware_interface::return_type AlphabotInterface::read(const rclcpp::Time &, const rclcpp::Duration &)
 {
+  const auto read_start = std::chrono::steady_clock::now();
+
   std::lock_guard<std::mutex> lock(serialMutex);
+
+  const auto lock_acquired = std::chrono::steady_clock::now();
+
+  const double mutex_wait_ms =
+      std::chrono::duration<double, std::milli>(
+          lock_acquired - read_start).count();
+
   try {
     if (!arduino_.IsOpen()) {
       RCLCPP_ERROR(node_->get_logger(), "Cannot read: Pico serial port is closed.");
       return hardware_interface::return_type::ERROR;
     }
-    // Keep partial lines across reads, without blocking the control loop on
-    // a missing newline or allowing continuous input to starve write().
-    for (size_t bytes = 0; bytes < 512 && arduino_.IsDataAvailable(); ++bytes) {
-      char byte;
-      arduino_.ReadByte(byte, 1);
+    // ============================================================
+    // BULK SERIAL READ
+    // ============================================================
+
+    std::string incoming;
+
+    const auto raw_read_start = std::chrono::steady_clock::now();
+
+    const int available_bytes = arduino_.GetNumberOfBytesAvailable();
+
+    if (available_bytes > 0)
+    {
+        // Read no more than 512 bytes per control cycle.
+        const size_t bytes_to_read = std::min(
+            static_cast<size_t>(available_bytes),
+            static_cast<size_t>(512));
+
+        arduino_.Read(incoming, bytes_to_read, 5);
+    }
+
+    const auto raw_read_end = std::chrono::steady_clock::now();
+
+    const double raw_read_ms =
+        std::chrono::duration<double, std::milli>(
+            raw_read_end - raw_read_start).count();
+
+    // ============================================================
+    // PROCESS RECEIVED BYTES
+    // ============================================================
+
+    const auto processing_start = std::chrono::steady_clock::now();
+
+    for (const char byte : incoming) {
       if (byte == '\r') {
         continue;
       }
@@ -462,6 +499,11 @@ hardware_interface::return_type AlphabotInterface::read(const rclcpp::Time &, co
       }
     }
 
+    const auto serial_read_end = std::chrono::steady_clock::now();
+
+    const double serial_read_ms =
+        std::chrono::duration<double, std::milli>(
+            serial_read_end - lock_acquired).count();
 
     const auto now = std::chrono::steady_clock::now();
 
@@ -483,11 +525,33 @@ hardware_interface::return_type AlphabotInterface::read(const rclcpp::Time &, co
                 "Pico heartbeat acknowledgement timed out");
         }
     }
+    // ============================================================
+    // TIMING DIAGNOSTICS
+    // ============================================================
+
+    const auto processing_end = std::chrono::steady_clock::now();
+
+    const double processing_ms =
+        std::chrono::duration<double, std::milli>(
+            processing_end - processing_start).count();
+
+    if (mutex_wait_ms > 5.0 ||
+        raw_read_ms > 5.0 ||
+        processing_ms > 5.0)
+    {
+        RCLCPP_WARN(
+            node_->get_logger(),
+            "READ TIMING: mutex=%.3f ms | UART read=%.3f ms | parsing/publishing=%.3f ms",
+            mutex_wait_ms,
+            raw_read_ms,
+            processing_ms);
+    }
   } catch (const std::exception &error) {
     RCLCPP_ERROR_STREAM(node_->get_logger(), "Pico serial read failed: " << error.what());
     closeConnection();
     return hardware_interface::return_type::ERROR;
   }
+
   return hardware_interface::return_type::OK;
 }
 
