@@ -1,227 +1,275 @@
 #!/usr/bin/env python3
-"""Odometry geometry calibration helper for the servicebot.
+"""Odometry geometry calibration helper (wheel radius / wheel separation).
 
 The diff_drive_controller (instance name ``alphabot_controller``) computes
-odometry from the wheel encoders using two geometry parameters:
+odometry from the wheel encoders using two geometry parameters, each scaled
+by a calibration multiplier:
 
-    wheel_radius      (m)   -- effective rolling radius of each wheel
-    wheel_separation  (m)   -- distance between the two wheel contact patches
+    effective radius      = wheel_radius     * {left,right}_wheel_radius_multiplier
+    effective separation  = wheel_separation * wheel_separation_multiplier
 
-Both are defined in ``alphabot_controller/config/servicebot/controllers.yaml``
-and can be fine-tuned at launch time via the ``*_multiplier`` launch args
-(see ``alphabot_firmware/launch/hardware_interface.launch.py``).
+Nominal values live in ``alphabot_controller/config/<robot_model>/controllers.yaml``.
 
-This script drives the robot through two standard tests and reports the
-correction multipliers you should feed back into the launch args:
+Two tests, run in this order (radius first -- the rotation test depends on it):
 
-  1. STRAIGHT test
-     Drive the robot straight for a known distance D (measured with a tape
-     measure / laser rangefinder). The odom-reported distance D_odom will
-     differ from D because of the (wrong) wheel_radius. The correction is:
+  1. STRAIGHT test  -> wheel radius multiplier
+     Drive straight for a known distance D (tape measure). Odom reports
+     D_odom. Because D_odom is proportional to the radius:
 
-         radius_multiplier = D / D_odom
+         radius_correction = D / D_odom
 
-     (If D_odom > D the radius is too big -> multiplier < 1.)
+  2. ROTATE test    -> wheel separation multiplier
+     Rotate in place N full turns (mark the floor / align to a wall and stop
+     when you are back exactly on the mark). Odom accumulates yaw theta_odom.
+     Because theta_odom = (dR - dL) / separation:
 
-  2. CIRCLE test
-     Drive the robot in a full circle (one wheel stationary, the other
-     turning) and measure the actual circle radius R (distance from the
-     stationary wheel to the robot's centre). The odom-reported radius
-     R_odom differs because of the (wrong) wheel_separation. The correction
-     is:
+         separation_correction = theta_odom / (N * 2*pi)
 
-         separation_multiplier = R_odom / R
+     (If odom thinks you turned MORE than you did, the separation is too
+     small -> correction > 1.)
 
-     (If R_odom > R the separation is too big -> multiplier < 1.)
+The script reads the controller's current multipliers (via the parameter
+service) so the values it prints are the FINAL multipliers to apply, i.e.
+``new = current * correction``. Run each test 2-3 times and average.
 
 Usage
 -----
-  # 1. Start the robot (real hardware) with the current nominal geometry:
-  #      ROBOT_MODEL=servicebot ros2 launch alphabot_bringup real_robot.launch.py
-  #
-  # 2. Run the straight test (the script will tell you when to start/stop):
-  python3 -m alphabot_firmware.calibrate_odometry straight --distance 2.0
-  #
-  # 3. Run the circle test:
-  python3 -m alphabot_firmware.calibrate_odometry circle --radius 0.5
-  #
-  # 4. Apply the reported multipliers at launch:
-  #      ROBOT_MODEL=servicebot ros2 launch alphabot_bringup real_robot.launch.py \
-  #          wheel_separation_multiplier:=<sep_mult> \
-  #          left_wheel_radius_multiplier:=<rad_mult> \
-  #          right_wheel_radius_multiplier:=<rad_mult>
+  # 1. Start the robot with the current geometry:
+  ROBOT_MODEL=servicebot ros2 launch alphabot_bringup real_robot.launch.py
 
-The script is read-only: it only subscribes to the odometry topic and prints
-results. It does NOT publish cmd_vel -- you drive the robot by hand (joystick,
-keyboard, or a separate terminal) so the test reflects real slip.
+  # 2. In a second terminal, run the straight test (drive by joystick/teleop):
+  ros2 run alphabot_firmware calibrate_odometry.py straight --distance 2.0
+
+  # 3. Apply the printed radius multipliers live, then run the rotate test:
+  ros2 run alphabot_firmware calibrate_odometry.py rotate --turns 5
+
+  # 4. Persist the final values in controllers.yaml (printed at the end).
+
+The script is read-only: it only subscribes to odometry and prints results.
+You drive the robot yourself so the test reflects real wheel/floor contact.
 """
 
 import argparse
 import math
-import sys
+import threading
+import time
 
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import parameter_value_to_python
 from nav_msgs.msg import Odometry
+from rcl_interfaces.srv import GetParameters
+
+MULTIPLIER_PARAMS = (
+    "wheel_separation_multiplier",
+    "left_wheel_radius_multiplier",
+    "right_wheel_radius_multiplier",
+)
 
 
 def _quat_to_yaw(q):
-    """Extract yaw (rotation about Z) from a unit quaternion (x, y, z, w)."""
-    sinr_cosp = 2.0 * (q.w * q.z + q.x * q.y)
-    cosr_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-    return math.atan2(sinr_cosp, cosr_cosp)
+    siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+    cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    return math.atan2(siny_cosp, cosy_cosp)
+
+
+def _wrap(angle):
+    return math.atan2(math.sin(angle), math.cos(angle))
 
 
 class OdomCalibrator(Node):
-    """Subscribes to an odometry topic and accumulates distance / heading."""
+    """Accumulates displacement, path length and unwrapped yaw from odometry."""
 
-    def __init__(self, odom_topic: str):
+    def __init__(self, odom_topic: str, controller_name: str):
         super().__init__("odom_calibrator")
-        self.odom_topic = odom_topic
-        self.last_pose = None          # (x, y, yaw)
-        self.last_stamp = None
-        self.total_path = 0.0         # integrated path length (m)
-        self.first_pose = None        # (x, y, yaw) at start
-        self.msg_count = 0
+        self._lock = threading.Lock()
+        self.controller_name = controller_name
+        self.reset()
         self.create_subscription(Odometry, odom_topic, self._odom_cb, 10)
         self.get_logger().info(f"Subscribed to {odom_topic}")
 
     def _odom_cb(self, msg: Odometry):
         p = msg.pose.pose.position
-        o = msg.pose.pose.orientation
-        pose = (p.x, p.y, _quat_to_yaw(o))
-        if self.last_pose is not None:
-            dx = pose[0] - self.last_pose[0]
-            dy = pose[1] - self.last_pose[1]
-            self.total_path += math.hypot(dx, dy)
-        else:
-            self.first_pose = pose
-        self.last_pose = pose
-        self.last_stamp = msg.header.stamp
-        self.msg_count += 1
+        yaw = _quat_to_yaw(msg.pose.pose.orientation)
+        with self._lock:
+            if self.first_pose is None:
+                self.first_pose = (p.x, p.y, yaw)
+            else:
+                self.total_path += math.hypot(p.x - self.last_pose[0], p.y - self.last_pose[1])
+                self.total_yaw += _wrap(yaw - self.last_pose[2])
+            self.last_pose = (p.x, p.y, yaw)
+            self.msg_count += 1
 
     def reset(self):
-        self.last_pose = None
-        self.first_pose = None
-        self.total_path = 0.0
-        self.msg_count = 0
+        with self._lock:
+            self.first_pose = None
+            self.last_pose = None
+            self.total_path = 0.0
+            self.total_yaw = 0.0
+            self.msg_count = 0
 
     def snapshot(self):
-        return {
-            "path": self.total_path,
-            "first": self.first_pose,
-            "last": self.last_pose,
-            "count": self.msg_count,
-        }
+        with self._lock:
+            displacement = 0.0
+            if self.first_pose and self.last_pose:
+                displacement = math.hypot(
+                    self.last_pose[0] - self.first_pose[0],
+                    self.last_pose[1] - self.first_pose[1])
+            return {
+                "displacement": displacement,
+                "path": self.total_path,
+                "yaw": self.total_yaw,
+                "count": self.msg_count,
+            }
+
+    def get_current_multipliers(self, timeout_s: float = 3.0):
+        """Read the controller's current multipliers; fall back to 1.0 if unreachable."""
+        defaults = {name: 1.0 for name in MULTIPLIER_PARAMS}
+        client = self.create_client(GetParameters, f"/{self.controller_name}/get_parameters")
+        if not client.wait_for_service(timeout_sec=timeout_s):
+            self.get_logger().warn(
+                f"/{self.controller_name}/get_parameters not available; assuming multipliers = 1.0")
+            return defaults
+        req = GetParameters.Request(names=list(MULTIPLIER_PARAMS))
+        future = client.call_async(req)
+        t0 = time.time()
+        while not future.done() and time.time() - t0 < timeout_s:
+            time.sleep(0.05)
+        if not future.done() or future.result() is None:
+            self.get_logger().warn("Parameter query timed out; assuming multipliers = 1.0")
+            return defaults
+        values = {}
+        for name, pv in zip(MULTIPLIER_PARAMS, future.result().values):
+            v = parameter_value_to_python(pv)
+            values[name] = float(v) if v is not None else 1.0
+        return values
 
 
-def _wait_for_odom(node: OdomCalibrator, timeout_s: float = 5.0):
-    """Spin until at least one odom message arrives (or timeout)."""
-    import time
+def _wait_for_odom(node: OdomCalibrator, timeout_s: float = 5.0) -> bool:
     t0 = time.time()
     while node.msg_count == 0 and (time.time() - t0) < timeout_s:
-        rclpy.spin_once(node, timeout_sec=0.1)
+        time.sleep(0.1)
     return node.msg_count > 0
 
 
-def _drive_prompt(label: str, hint: str):
+def _prompt(label: str, hint: str, node: OdomCalibrator):
     print(f"\n=== {label} ===")
     print(hint)
-    print("Press ENTER when the robot has FINISHED the manoeuvre ...")
-    input()
-
-
-def run_straight_test(measured_distance: float, odom_topic: str):
-    node = OdomCalibrator(odom_topic)
-    rclpy.spin(node)
-    if not _wait_for_odom(node):
-        node.get_logger().error(f"No messages on {odom_topic} within 5 s.")
-        return None
+    input("Position the robot at the START mark, then press ENTER to begin recording ...")
     node.reset()
-    _drive_prompt(
-        "STRAIGHT TEST",
-        "Drive the robot in a straight line for the measured distance "
-        f"({measured_distance:.3f} m). Use a tape measure or a fixed laser "
-        "target. Keep it as straight as you can.",
-    )
+    input("Perform the manoeuvre. Press ENTER when the robot has STOPPED on the END mark ...")
     snap = node.snapshot()
-    odom_distance = snap["path"]
+    if snap["count"] < 2:
+        node.get_logger().error("Not enough odometry messages were received during the test.")
+        return None
+    return snap
+
+
+def _print_apply(node: OdomCalibrator, new_values: dict):
+    print("\n  Apply live (controller re-reads params on the fly):")
+    for name, value in new_values.items():
+        print(f"    ros2 param set /{node.controller_name} {name} {value:.4f}")
+    print("\n  Persist in alphabot_controller/config/<robot_model>/controllers.yaml:")
+    for name, value in new_values.items():
+        print(f"    {name}: {value:.4f}")
+
+
+def run_straight_test(node: OdomCalibrator, measured_distance: float):
+    current = node.get_current_multipliers()
+    snap = _prompt(
+        "STRAIGHT TEST (wheel radius)",
+        f"Drive the robot in a straight line for exactly {measured_distance:.3f} m\n"
+        "(tape measure / laser target). Keep it as straight as you can.",
+        node)
+    if snap is None:
+        return
+    odom_distance = snap["displacement"]
     if odom_distance < 1e-3:
-        node.get_logger().error("Odom path length ~0 -- did the robot move?")
-        return None
-    radius_multiplier = measured_distance / odom_distance
-    print(f"\n  measured distance : {measured_distance:.4f} m")
-    print(f"  odom distance     : {odom_distance:.4f} m")
-    print(f"  error             : {(odom_distance/measured_distance - 1)*100:+.1f}%")
-    print(f"\n  >>> left_wheel_radius_multiplier  = {radius_multiplier:.4f}")
-    print(f"  >>> right_wheel_radius_multiplier = {radius_multiplier:.4f}")
-    node.destroy_node()
-    return radius_multiplier
+        node.get_logger().error("Odom displacement ~0 -- did the robot move?")
+        return
+    correction = measured_distance / odom_distance
+    print(f"\n  measured distance   : {measured_distance:.4f} m")
+    print(f"  odom displacement   : {odom_distance:.4f} m   (path length {snap['path']:.4f} m)")
+    print(f"  odom error          : {(odom_distance / measured_distance - 1) * 100:+.2f} %")
+    print(f"  radius correction   : x {correction:.4f}")
+    new_values = {
+        "left_wheel_radius_multiplier": current["left_wheel_radius_multiplier"] * correction,
+        "right_wheel_radius_multiplier": current["right_wheel_radius_multiplier"] * correction,
+    }
+    _print_apply(node, new_values)
 
 
-def run_circle_test(measured_radius: float, odom_topic: str):
-    node = OdomCalibrator(odom_topic)
-    rclpy.spin(node)
-    if not _wait_for_odom(node):
-        node.get_logger().error(f"No messages on {odom_topic} within 5 s.")
-        return None
-    node.reset()
-    _drive_prompt(
-        "CIRCLE TEST",
-        "Drive the robot in a FULL circle with one wheel stationary (turn in "
-        "place around the stationary wheel). Measure the circle radius R "
-        f"({measured_radius:.3f} m) = distance from the stationary wheel to "
-        "the robot's centre. One full revolution (360 deg) is ideal.",
-    )
-    snap = node.snapshot()
-    first, last = snap["first"], snap["last"]
-    if first is None or last is None:
-        node.get_logger().error("Not enough odom messages.")
-        return None
-    # Odom-reported circle radius: for a full circle the robot returns to its
-    # start, so the path length ~ 2*pi*R_odom. Use the integrated path length
-    # (robust to the exact start/end pose) divided by 2*pi.
-    odom_path = snap["path"]
-    if odom_path < 1e-3:
-        node.get_logger().error("Odom path length ~0 -- did the robot turn?")
-        return None
-    odom_radius = odom_path / (2.0 * math.pi)
-    separation_multiplier = odom_radius / measured_radius
-    print(f"\n  measured circle radius : {measured_radius:.4f} m")
-    print(f"  odom circle radius     : {odom_radius:.4f} m  (path {odom_path:.4f} m / 2pi)")
-    print(f"  error                  : {(odom_radius/measured_radius - 1)*100:+.1f}%")
-    print(f"\n  >>> wheel_separation_multiplier = {separation_multiplier:.4f}")
-    node.destroy_node()
-    return separation_multiplier
+def run_rotate_test(node: OdomCalibrator, turns: float):
+    current = node.get_current_multipliers()
+    expected_yaw = turns * 2.0 * math.pi
+    snap = _prompt(
+        "ROTATE TEST (wheel separation)",
+        f"Rotate the robot IN PLACE for exactly {turns:g} full turn(s) "
+        f"({math.degrees(expected_yaw):.0f} deg).\n"
+        "Mark the heading on the floor (or align to a wall) and stop when you are "
+        "back exactly on the mark. Rotate slowly to avoid wheel slip.",
+        node)
+    if snap is None:
+        return
+    odom_yaw = snap["yaw"]
+    if abs(odom_yaw) < 1e-2:
+        node.get_logger().error("Odom yaw change ~0 -- did the robot rotate?")
+        return
+    if snap["displacement"] > 0.10:
+        node.get_logger().warn(
+            f"Robot drifted {snap['displacement']:.2f} m during the rotation; "
+            "result may be inaccurate.")
+    correction = abs(odom_yaw) / expected_yaw
+    print(f"\n  expected rotation    : {math.degrees(expected_yaw):.1f} deg")
+    print(f"  odom rotation        : {math.degrees(abs(odom_yaw)):.1f} deg")
+    print(f"  odom error           : {(correction - 1) * 100:+.2f} %")
+    print(f"  separation correction: x {correction:.4f}")
+    new_values = {
+        "wheel_separation_multiplier": current["wheel_separation_multiplier"] * correction,
+    }
+    _print_apply(node, new_values)
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Calibrate servicebot odometry geometry (wheel radius / separation)."
-    )
+        description="Calibrate diff-drive odometry geometry (wheel radius / separation).")
+    parser.add_argument("--odom-topic", default="/alphabot_controller/odom",
+                        help="Odometry topic (default /alphabot_controller/odom)")
+    parser.add_argument("--controller", default="alphabot_controller",
+                        help="diff_drive_controller node name (default alphabot_controller)")
     sub = parser.add_subparsers(dest="mode", required=True)
 
-    p_straight = sub.add_parser("straight", help="Straight-line distance test -> radius multiplier")
+    p_straight = sub.add_parser("straight", help="Straight-line test -> wheel radius multipliers")
     p_straight.add_argument("--distance", type=float, default=2.0,
                             help="Measured straight-line distance in metres (default 2.0)")
-    p_straight.add_argument("--odom-topic", default="/alphabot_controller/odom",
-                            help="Odometry topic (default /alphabot_controller/odom)")
 
-    p_circle = sub.add_parser("circle", help="Full-circle test -> separation multiplier")
-    p_circle.add_argument("--radius", type=float, default=0.5,
-                          help="Measured circle radius in metres (default 0.5)")
-    p_circle.add_argument("--odom-topic", default="/alphabot_controller/odom",
-                          help="Odometry topic (default /alphabot_controller/odom)")
+    p_rotate = sub.add_parser("rotate", help="In-place rotation test -> wheel separation multiplier")
+    p_rotate.add_argument("--turns", type=float, default=5.0,
+                          help="Number of full in-place turns performed (default 5)")
 
     args = parser.parse_args()
 
     rclpy.init()
+    node = OdomCalibrator(args.odom_topic, args.controller)
+    executor = rclpy.executors.SingleThreadedExecutor()
+    executor.add_node(node)
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
     try:
+        if not _wait_for_odom(node):
+            node.get_logger().error(
+                f"No messages on {args.odom_topic} within 5 s. Is the robot running?")
+            return
         if args.mode == "straight":
-            run_straight_test(args.distance, args.odom_topic)
-        elif args.mode == "circle":
-            run_circle_test(args.radius, args.odom_topic)
+            run_straight_test(node, args.distance)
+        else:
+            run_rotate_test(node, args.turns)
+    except KeyboardInterrupt:
+        pass
     finally:
+        executor.shutdown()
+        spin_thread.join(timeout=2.0)
+        node.destroy_node()
         rclpy.shutdown()
 
 

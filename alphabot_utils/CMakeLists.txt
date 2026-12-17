@@ -96,7 +96,16 @@ install(PROGRAMS
   ${PROJECT_NAME}/virtual_joystick.py
   ${PROJECT_NAME}/detect_edge.py
   ${PROJECT_NAME}/gotogoal.py
+  ${PROJECT_NAME}/motion_recorder.py
+  ${PROJECT_NAME}/motion_test_sequencer.py
+  ${PROJECT_NAME}/motion_analysis.py
   DESTINATION lib/${PROJECT_NAME}
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_motion_analysis test/test_motion_analysis.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
+endif()
 
 ament_package()

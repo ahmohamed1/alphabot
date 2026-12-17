@@ -18,7 +18,9 @@
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/magnetic_field.hpp>
 #include <std_msgs/msg/float32.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/u_int16.hpp>
 #include <std_msgs/msg/u_int8.hpp>
 
 namespace
@@ -30,6 +32,35 @@ rclcpp::Publisher<sensor_msgs::msg::MagneticField>::SharedPtr magneticFieldPubli
 rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr bumperPublisher;
 
 rclcpp::Subscription<std_msgs::msg::String>::SharedPtr ledCommandSubscription;
+
+// TEMPORARY(pid-debug): firmware PID rows for the motion recorder.
+// data = [pico_ms, target_l, target_r, actual_l, actual_r, ff_l, ff_r,
+//         pid_l, pid_r, pwm_l, pwm_r, battery_v, skipped]
+rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pidDebugPublisher;
+rclcpp::Subscription<std_msgs::msg::UInt16>::SharedPtr pidDebugPeriodSubscription;
+constexpr size_t PID_DEBUG_FIELDS = 14;
+
+// TEMPORARY(pid-debug): live PID/feedforward tuning passthrough to the Pico.
+rclcpp::Subscription<std_msgs::msg::String>::SharedPtr tuningCommandSubscription;
+
+bool isAllowedTuningCommand(const std::string &command)
+{
+    static const char *const prefixes[] = {
+        "KP1=", "KI1=", "KD1=", "KP2=", "KI2=", "KD2=", "FF,", "RESET"};
+
+    if (command.find('\n') != std::string::npos ||
+        command.find('\r') != std::string::npos) {
+        return false;
+    }
+
+    for (const char *prefix : prefixes) {
+        if (command.rfind(prefix, 0) == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
 
 constexpr auto STATE_TIMEOUT = std::chrono::milliseconds(1000);
 
@@ -109,6 +140,8 @@ bool AlphabotInterface::closeConnection()
     if (arduino_.IsOpen()) {
 
         try {
+            // TEMPORARY(pid-debug): stop the diagnostic stream with the link.
+            arduino_.Write("PID_DEBUG,0\n");
             // Send zero wheel targets before closing UART.
             arduino_.Write("S,0.000,0.000\n");
             arduino_.DrainWriteBuffer();
@@ -224,6 +257,96 @@ CallbackReturn AlphabotInterface::on_init(
                     RCLCPP_ERROR_STREAM(
                         rclcpp::get_logger("AlphabotInterface"),
                         "Could not send LED command: " << error.what());
+                }
+            });
+
+
+    // ============================================================
+    // TEMPORARY(pid-debug): PID DIAGNOSTIC STREAM
+    // ============================================================
+
+    pidDebugPublisher =
+        node_->create_publisher<std_msgs::msg::Float64MultiArray>(
+            "pico/pid_debug", 50);
+
+    // 0 disables the stream; otherwise the Pico row period in ms (20-1000).
+    pidDebugPeriodSubscription =
+        node_->create_subscription<std_msgs::msg::UInt16>(
+            "pico/pid_debug_period_ms",
+            10,
+
+            [this](const std_msgs::msg::UInt16::SharedPtr message) {
+
+                if (message->data != 0 &&
+                    (message->data < 20 || message->data > 1000)) {
+                    RCLCPP_WARN(
+                        node_->get_logger(),
+                        "Ignoring PID debug period %u ms (allowed 20-1000, 0 = off)",
+                        message->data);
+                    return;
+                }
+
+                const std::string command = message->data == 0
+                    ? "PID_DEBUG,0\n"
+                    : "PID_DEBUG,1," + std::to_string(message->data) + "\n";
+
+                try {
+                    std::lock_guard<std::mutex> lock(serialMutex);
+
+                    if (arduino_.IsOpen()) {
+                        arduino_.Write(command);
+                    }
+                    else {
+                        RCLCPP_WARN(
+                            node_->get_logger(),
+                            "Ignoring PID debug command: serial port is closed.");
+                    }
+                }
+                catch (const std::exception &error) {
+                    RCLCPP_ERROR_STREAM(
+                        rclcpp::get_logger("AlphabotInterface"),
+                        "Could not send PID debug command: " << error.what());
+                }
+            });
+
+
+    // TEMPORARY(pid-debug): forward whitelisted tuning commands
+    // (KP1=/KI1=/KD1=/KP2=/KI2=/KD2=/FF,.../RESET) to the Pico.
+    tuningCommandSubscription =
+        node_->create_subscription<std_msgs::msg::String>(
+            "pico/tuning_command",
+            10,
+
+            [this](const std_msgs::msg::String::SharedPtr message) {
+
+                if (!isAllowedTuningCommand(message->data)) {
+                    RCLCPP_WARN(
+                        node_->get_logger(),
+                        "Ignoring tuning command '%s': not in whitelist",
+                        message->data.c_str());
+                    return;
+                }
+
+                try {
+                    std::lock_guard<std::mutex> lock(serialMutex);
+
+                    if (arduino_.IsOpen()) {
+                        arduino_.Write(message->data + "\n");
+                        RCLCPP_INFO(
+                            node_->get_logger(),
+                            "Sent tuning command: %s",
+                            message->data.c_str());
+                    }
+                    else {
+                        RCLCPP_WARN(
+                            node_->get_logger(),
+                            "Ignoring tuning command: serial port is closed.");
+                    }
+                }
+                catch (const std::exception &error) {
+                    RCLCPP_ERROR_STREAM(
+                        rclcpp::get_logger("AlphabotInterface"),
+                        "Could not send tuning command: " << error.what());
                 }
             });
 
@@ -395,9 +518,10 @@ hardware_interface::return_type AlphabotInterface::read(
 
         if (available_bytes > 0) {
 
+            // TEMPORARY(pid-debug): was 512; the PID stream needs more per 10 Hz cycle.
             const size_t bytes_to_read = std::min(
                 static_cast<size_t>(available_bytes),
-                static_cast<size_t>(512));
+                static_cast<size_t>(4096));
 
             arduino_.Read(incoming, bytes_to_read, 5);
         }
@@ -465,6 +589,36 @@ hardware_interface::return_type AlphabotInterface::read(
                 RCLCPP_INFO(
                     node_->get_logger(),
                     "Pico state reset confirmed");
+
+                continue;
+            }
+
+
+            // ====================================================
+            // TEMPORARY(pid-debug): PID DIAGNOSTIC ROWS
+            // ====================================================
+
+            if (fields[0] == "PID") {
+
+                if (fields.size() != PID_DEBUG_FIELDS) {
+                    continue;
+                }
+
+                std_msgs::msg::Float64MultiArray pidRow;
+                pidRow.data.resize(PID_DEBUG_FIELDS - 1);
+
+                bool pidValid = true;
+
+                for (size_t index = 1; index < PID_DEBUG_FIELDS; ++index) {
+                    if (!readDouble(fields[index], pidRow.data[index - 1])) {
+                        pidValid = false;
+                        break;
+                    }
+                }
+
+                if (pidValid) {
+                    pidDebugPublisher->publish(pidRow);
+                }
 
                 continue;
             }

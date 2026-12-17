@@ -35,20 +35,22 @@ alphabot_controller:
     #                      (wheel_left_joint y=+0.1, wheel_right_joint y=-0.1)
     #                      => 0.200 m.
     # These are the CAD/nominal values. For fine-tuning against the real robot
-    # (tire slip, effective rolling radius, wheelbase), override the *_multiplier
-    # params below at launch time (see alphabot_firmware/launch/hardware_interface.launch.py)
-    # rather than editing this file.
+    # (tire slip, effective rolling radius, wheelbase), tune the *_multiplier
+    # params below rather than these nominal values. Use
+    #   ros2 run alphabot_firmware calibrate_odometry.py straight|rotate
+    # to measure them (test live with `ros2 param set /alphabot_controller ...`,
+    # then persist the result here).
     wheel_separation : 0.20
-    wheel_radius : 0.05258
+    wheel_radius: 0.05258
 
-    # Calibration multipliers (default 1.0 = use the nominal values above).
-    #   wheel_separation_multiplier  : scales wheel_separation
-    #   left/right_wheel_radius_multiplier : per-wheel radius scale (catches
-    #   left/right asymmetry / different tire wear).
-    # e.g. if the robot turns slightly wide, raise wheel_separation_multiplier.
     wheel_separation_multiplier: 1.0
-    left_wheel_radius_multiplier: 1.0
-    right_wheel_radius_multiplier: 1.0
+    # 2026-12-17: gyro-vs-encoder straight-line test showed the left wheel
+    # travels ~1.0% further per encoder tick than the right (effective rolling
+    # radius ratio L/R ~= 1.017), so the left multiplier is scaled by that
+    # ratio. NOTE: diff_drive_controller (Jazzy) only reads these at
+    # configure time; a `ros2 param set` has no effect until restart.
+    left_wheel_radius_multiplier: 0.9635
+    right_wheel_radius_multiplier: 0.9473
 
     # Velocity commands timeout [s], default 0.5
     cmd_vel_timeout: 0.5
@@ -73,18 +75,18 @@ alphabot_controller:
     linear:
       x:
         has_velocity_limits    : true
-        max_velocity           : 1.0  # m/s
+        max_velocity           : 0.8  # m/s
         min_velocity           : -0.65 # m/s
         has_acceleration_limits: true
-        max_acceleration       : 6.0  # m/s^2
-        min_acceleration       : -3.5 # m/s^2
+        max_acceleration       : 0.35  # m/s^2
+        min_acceleration       : -0.25 # m/s^2
         has_jerk_limits        : false
-        max_jerk               : 5.0  # m/s^3
+        max_jerk               : 0.5 # m/s^3
     angular:
       z:
         has_velocity_limits    : true
-        max_velocity           : 4.5 # rad/s
+        max_velocity           : 10.5 # rad/s
         has_acceleration_limits: true
-        max_acceleration       : 5.0 # rad/s^2
+        max_acceleration       : 10.0 # rad/s^2
         has_jerk_limits        : false
         max_jerk               : 2.5  # rad/s^3
